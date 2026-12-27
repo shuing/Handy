@@ -1506,9 +1506,10 @@ impl ModelManager {
         Ok(())
     }
 
-    /// Discover custom Whisper-family models in the models directory: legacy
-    /// GGML `.bin` files and `.gguf` files (both load through transcribe-cpp).
-    /// Skips files that match predefined model filenames.
+    /// Discover custom models in the models directory: legacy GGML `.bin` files
+    /// and `.gguf` files (both load through transcribe-cpp), plus tinyasr
+    /// `.tzf` files (loaded by the tinyasr engine in the worker). Skips files
+    /// that match predefined model filenames.
     fn discover_custom_transcribe_models(
         models_dir: &Path,
         available_models: &mut HashMap<String, ModelInfo>,
@@ -1555,10 +1556,13 @@ impl ModelManager {
             // including `.partial` downloads like "model.bin.partial" — is
             // skipped, since it ends in neither extension. The model ID is the
             // filename with its extension removed.
-            let (model_id, is_gguf) = if let Some(stem) = filename.strip_suffix(".bin") {
-                (stem.to_string(), false)
+            let (model_id, is_gguf, is_tinyasr) = if let Some(stem) = filename.strip_suffix(".bin") {
+                (stem.to_string(), false, false)
             } else if let Some(stem) = filename.strip_suffix(".gguf") {
-                (stem.to_string(), true)
+                (stem.to_string(), true, false)
+            } else if let Some(stem) = filename.strip_suffix(".tzf") {
+                // tinyasr model (uncompressed .tzf only; .tzf.gz is not discovered)
+                (stem.to_string(), false, true)
             } else {
                 continue;
             };
@@ -1635,8 +1639,15 @@ impl ModelManager {
             let caps = local_caps(&probe);
             let display_name = probed_display_name(&probe).unwrap_or(fallback_display_name);
 
+            let description = if is_tinyasr {
+                "TinyASR model (local .tzf)".to_string()
+            } else {
+                "Not officially supported".to_string()
+            };
+
             info!(
-                "Discovered custom transcribe-cpp model: {} ({}, {} MB, streaming={})",
+                "Discovered custom {} model: {} ({}, {} MB, streaming={})",
+                if is_tinyasr { "tinyasr" } else { "transcribe-cpp" },
                 model_id, filename, size_mb, caps.supports_streaming
             );
 
@@ -1645,7 +1656,7 @@ impl ModelManager {
                 ModelInfo {
                     id: model_id,
                     name: display_name,
-                    description: "Not officially supported".to_string(),
+                    description,
                     filename,
                     source: ModelSource::Local, // already on disk; nothing to download
                     size_mb,

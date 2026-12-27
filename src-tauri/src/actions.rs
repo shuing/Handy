@@ -577,7 +577,12 @@ impl ShortcutAction for TranscribeAction {
             .as_ref()
             .map(|m| m.supports_streaming)
             .unwrap_or(false);
-        let vad_policy = if !settings.vad_enabled {
+        // tinyasr runs its own VAD over the clip, so it needs the microphone
+        // audio unfiltered (real pauses included).
+        let model_is_tinyasr = selected_model_info
+            .as_ref()
+            .is_some_and(|m| m.filename.ends_with(".tzf"));
+        let vad_policy = if !settings.vad_enabled || model_is_tinyasr {
             VadPolicy::Disabled
         } else if model_supports_streaming {
             VadPolicy::Streaming
@@ -589,7 +594,7 @@ impl ShortcutAction for TranscribeAction {
         // model, and a wrong guess costs only an idle worker.
         let expected_model = ModelTraits {
             streaming: model_supports_streaming,
-            long_form: false,
+            long_form: model_is_tinyasr,
         };
         if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
             tm.start_stream();

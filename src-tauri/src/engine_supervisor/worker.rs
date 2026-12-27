@@ -29,6 +29,13 @@ struct Incoming {
     pcm: Vec<f32>,
 }
 
+/// The engine this worker currently holds: transcribe-cpp (the default) or a
+/// tinyasr `.tzf` model.
+enum LoadedSession {
+    Cpp { session: Session, info: LoadedInfo },
+    Tiny(super::tiny::TinyModel),
+}
+
 pub fn run() -> i32 {
     // The worker owns the per-run engine scratch, so it needs the same glibc
     // tuning as the app (#1792). Before anything allocates.
@@ -79,7 +86,7 @@ pub fn run() -> i32 {
     );
 
     let mut output = protocol_out;
-    let mut session: Option<(Session, LoadedInfo)> = None;
+    let mut session: Option<LoadedSession> = None;
 
     while let Ok(Incoming { request, pcm }) = requests.recv() {
         let finished_run = matches!(request, Request::Run { .. });
@@ -103,17 +110,31 @@ pub fn run() -> i32 {
             } => {
                 // Free any previous model first to avoid holding two at once.
                 session = None;
-                match load(&path, backend, device) {
-                    Ok(loaded) => {
-                        let info = loaded.1.clone();
-                        session = Some(loaded);
-                        Response::Loaded(info)
+                if super::tiny::is_tinyasr_model_path(&path) {
+                    match super::tiny::TinyModel::load(&path) {
+                        Ok(model) => {
+                            let info = model.loaded_info().clone();
+                            session = Some(LoadedSession::Tiny(model));
+                            Response::Loaded(info)
+                        }
+                        Err(e) => Response::Error(e),
                     }
-                    Err(e) => Response::Error(e),
+                } else {
+                    match load(&path, backend, device) {
+                        Ok((cpp_session, info)) => {
+                            let loaded = info.clone();
+                            session = Some(LoadedSession::Cpp {
+                                session: cpp_session,
+                                info,
+                            });
+                            Response::Loaded(loaded)
+                        }
+                        Err(e) => Response::Error(e),
+                    }
                 }
             }
             Request::Run { options } => match session.as_mut() {
-                Some((session, info)) => {
+                Some(LoadedSession::Cpp { session, info }) => {
                     if inject_fault("run", info.on_gpu) {
                         injected_backend_error()
                     } else {
@@ -123,24 +144,33 @@ pub fn run() -> i32 {
                         }
                     }
                 }
+                Some(LoadedSession::Tiny(model)) => match model.transcribe(&pcm, &options) {
+                    Ok(transcript) => Response::Transcript(transcript),
+                    Err(e) => Response::Error(e),
+                },
                 None => not_loaded(),
             },
             Request::StreamBegin { run, stream } => match session.as_mut() {
-                Some((session, info)) => match session.stream(&run, &stream) {
-                    Ok(stream) => {
-                        if write_message(&mut output, &Response::Ok, None).is_err() {
-                            return 1;
+                Some(LoadedSession::Cpp { session, info }) => {
+                    match session.stream(&run, &stream) {
+                        Ok(stream) => {
+                            if write_message(&mut output, &Response::Ok, None).is_err() {
+                                return 1;
+                            }
+                            let on_gpu = info.on_gpu;
+                            if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
+                                error!("Protocol write failed during stream: {}", e);
+                                return 1;
+                            }
+                            crate::memory::trim_freed_memory();
+                            continue;
                         }
-                        let on_gpu = info.on_gpu;
-                        if let Err(e) = serve_stream(stream, &requests, &mut output, on_gpu) {
-                            error!("Protocol write failed during stream: {}", e);
-                            return 1;
-                        }
-                        crate::memory::trim_freed_memory();
-                        continue;
+                        Err(e) => run_error(e),
                     }
-                    Err(e) => run_error(e),
-                },
+                }
+                Some(LoadedSession::Tiny(_)) => Response::Error(
+                    "tinyasr models do not support live streaming".to_string(),
+                ),
                 None => not_loaded(),
             },
             Request::Feed | Request::Finalize { .. } | Request::StreamReset => {
